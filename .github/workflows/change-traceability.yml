@@ -68,7 +68,7 @@ jobs:
           for KEY in $KEYS; do
             STATUS=$(curl --silent --show-error --output issue.json --write-out "%{http_code}" \
               --user "$JIRA_EMAIL:$JIRA_API_TOKEN" --header "Accept: application/json" \
-              "$JIRA_BASE_URL/rest/api/3/issue/$KEY?fields=summary,status")
+              "$JIRA_BASE_URL/rest/api/3/issue/$KEY?fields=summary,status,labels,description")
             if [ "$STATUS" = "200" ]; then
               if gh api -H "Accept: application/vnd.github.raw" \
                    "repos/$GH_REPO/contents/specs/$KEY/spec.md?ref=$BASE_REF" > spec.md 2> /dev/null; then
@@ -78,7 +78,9 @@ jobs:
               fi
               jq --slurpfile i issue.json --rawfile spec spec.md --argjson has "$HAS_SPEC" \
                 '. + [{key: $i[0].key, found: true, summary: $i[0].fields.summary,
-                       status: $i[0].fields.status.name, has_spec: $has, spec: $spec}]' \
+                       status: $i[0].fields.status.name, has_spec: $has, spec: $spec,
+                       labels: ($i[0].fields.labels // []),
+                       text: ($i[0].fields.summary + " " + ($i[0].fields.description | tostring))}]' \
                 tickets.json > t.json && mv t.json tickets.json
             elif [ "$STATUS" = "404" ]; then
               jq --arg k "$KEY" '. + [{key: $k, found: false}]' tickets.json > t.json && mv t.json tickets.json
@@ -130,6 +132,20 @@ jobs:
               | select([ $t[0][] | select(.found) | "specs/\(.key)/" ] | map(. as $p | $f | startswith($p)) | any | not) ]
             | join(", ")' changed_files.txt)
           CITED=$(jq -r 'map(.key) | join(", ")' tickets.json)
+          SPEC_KEYS=$(grep -oE '^specs/[^/]+/' changed_files.txt | cut -d/ -f2 | sort -u | paste -sd' ' - || true)
+          SPEC_COUNT=$(echo "$SPEC_KEYS" | wc -w)
+          MAINT=$(jq -r '[.[] | select(.found and ((.labels // []) | index("spec-maintenance"))
+                   and (.status | ascii_downcase | test("cancel|^idea$") | not)) | .key] | first // empty' tickets.json)
+          UNLISTED=""
+          if [ -n "$MAINT" ]; then
+            for K in $SPEC_KEYS; do
+              jq -e --arg m "$MAINT" --arg k "$K" '.[] | select(.key == $m) | .text | test("\\b" + $k + "\\b")' tickets.json > /dev/null \
+                || UNLISTED="$UNLISTED $K"
+            done
+          fi
+          echo "Specs changed: ${SPEC_KEYS:-none} | maintenance ticket: ${MAINT:-none}"
+          echo "MAINT=$MAINT" >> "$GITHUB_ENV"
+
           if [ "$EMERGENCY" = "true" ]; then
             GATE="emergency"
             REASON="emergency-change label is set; ticket checks skipped"
@@ -145,6 +161,12 @@ jobs:
           elif [ "$PR_KIND" = "spec" ] && [ -n "$STRAY" ]; then
             GATE="spec_outside_ticket"
             REASON="spec files outside every cited ticket's folder: $STRAY"
+          elif [ "$PR_KIND" = "spec" ] && [ "$SPEC_COUNT" -gt 1 ] && [ -z "$MAINT" ]; then
+            GATE="multi_spec"
+            REASON="this PR changes $SPEC_COUNT specs ($SPEC_KEYS); open one spec PR per ticket, or cite a To Do ticket labelled spec-maintenance that lists every affected key"
+          elif [ "$PR_KIND" = "spec" ] && [ "$SPEC_COUNT" -gt 1 ] && [ -n "$UNLISTED" ]; then
+            GATE="multi_spec"
+            REASON="maintenance ticket $MAINT does not list:$UNLISTED"
           elif [ "$PR_KIND" = "spec" ]; then
             GATE="spec_change"
             REASON="spec change for $CITED: tickets found and not cancelled, files inside their folders"
@@ -316,6 +338,9 @@ jobs:
             mixed)
               RESULT="blocked"
               DETAIL="Mixed change: $GATE_REASON." ;;
+            multi_spec)
+              RESULT="blocked"
+              DETAIL="One spec per PR: $GATE_REASON." ;;
             spec_outside_ticket)
               RESULT="blocked"
               DETAIL="Spec outside its ticket: $GATE_REASON." ;;
@@ -331,6 +356,9 @@ jobs:
               elif [ "$SPEC_QUALITY_MODE" = "blocking" ] && jq -e 'any(.[]; .verdict == "needs_work")' reviews.json > /dev/null; then
                 RESULT="blocked"
                 DETAIL="Spec review, blocking mode: $REVIEW."
+              elif [ -n "$MAINT" ] && jq -e 'any(.[]; .scope_change == "widened")' reviews.json > /dev/null; then
+                RESULT="blocked"
+                DETAIL="Maintenance may not widen a spec: $REVIEW. Raise a normal spec PR for that ticket."
               elif [ "$SPEC_APPROVED" != "true" ]; then
                 RESULT="blocked"
                 DETAIL="Awaiting approval: a spec owner other than the author must approve this commit in GitHub. The spec-approved label is not read. Review ($SPEC_QUALITY_MODE): $REVIEW."
@@ -348,6 +376,10 @@ jobs:
 
           printf '### Change traceability check\n**Result:** %s\n**Tickets cited:** %s\n**Reviewer:** %s\n**Detail:** %s\n' \
             "$RESULT" "$CITED" "${REVIEWER:-none}" "$DETAIL" > comment.md
+          if [ -n "$MAINT" ]; then
+            echo "**Maintenance ticket:** $MAINT" >> comment.md
+          fi
+
           gh pr comment "$PR_NUMBER" --body-file comment.md
 
           for KEY in $(jq -r '.[] | select(.found) | .key' tickets.json); do
