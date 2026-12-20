@@ -21,4 +21,6 @@ As an author, I want to know how many total views each of my storybooks has had.
 - Counting views of private stories
 - Story creation funnel and upload success rate analytics
 - Automated test suite for `lib/stories.js` and the upload/crop/resize pipeline
-- CI to run tests and build on PRs
+- CI to run tests and build on PRs. 
+
+2026-12-20 - small change

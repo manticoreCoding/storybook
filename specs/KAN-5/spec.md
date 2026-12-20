@@ -9,3 +9,5 @@ Provide a simple page displaying links to the current terms of use and privacy p
 ## Out of scope
 - Collecting user agreement or consent checkboxes.
 - Editing or rewriting the text of the terms of use and privacy policy documents.
+
+2026-12-20 - small change
