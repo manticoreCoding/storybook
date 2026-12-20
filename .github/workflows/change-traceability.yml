@@ -68,17 +68,31 @@ jobs:
           for KEY in $KEYS; do
             STATUS=$(curl --silent --show-error --output issue.json --write-out "%{http_code}" \
               --user "$JIRA_EMAIL:$JIRA_API_TOKEN" --header "Accept: application/json" \
-              "$JIRA_BASE_URL/rest/api/3/issue/$KEY?fields=summary,status,labels,description")
+              "$JIRA_BASE_URL/rest/api/3/issue/$KEY?fields=summary,status,labels,description,issuetype,issuelinks")
             if [ "$STATUS" = "200" ]; then
-              if gh api -H "Accept: application/vnd.github.raw" \
-                   "repos/$GH_REPO/contents/specs/$KEY/spec.md?ref=$BASE_REF" > spec.md 2> /dev/null; then
+              TYPE=$(jq -r '.fields.issuetype.name' issue.json)
+              ORIGINS=""; : > spec.md; HAS_SPEC=false
+              if [ "$TYPE" = "Bug" ]; then
+                LINKED=$(jq -r '[.fields.issuelinks[]? | (.inwardIssue // .outwardIssue)
+                  | select(.fields.issuetype.name | IN("Feature", "Story", "Task")) | .key] | unique | join(" ")' issue.json)
+                for O in $LINKED; do
+                  if gh api -H "Accept: application/vnd.github.raw" \
+                       "repos/$GH_REPO/contents/specs/$O/spec.md?ref=$BASE_REF" > o.md 2> /dev/null; then
+                    printf '\n--- spec of %s, the ticket this bug fixes ---\n' "$O" >> spec.md
+                    cat o.md >> spec.md; HAS_SPEC=true; ORIGINS="$ORIGINS $O"
+                  fi
+                done
+              elif gh api -H "Accept: application/vnd.github.raw" \
+                     "repos/$GH_REPO/contents/specs/$KEY/spec.md?ref=$BASE_REF" > spec.md 2> /dev/null; then
                 HAS_SPEC=true
               else
-                HAS_SPEC=false; : > spec.md
+                : > spec.md
               fi
               jq --slurpfile i issue.json --rawfile spec spec.md --argjson has "$HAS_SPEC" \
+                --arg type "$TYPE" --arg origins "$ORIGINS" \
                 '. + [{key: $i[0].key, found: true, summary: $i[0].fields.summary,
                        status: $i[0].fields.status.name, has_spec: $has, spec: $spec,
+                       type: $type, origins: ($origins | split(" ") | map(select(length > 0))),
                        labels: ($i[0].fields.labels // []),
                        text: ($i[0].fields.summary + " " + ($i[0].fields.description | tostring))}]' \
                 tickets.json > t.json && mv t.json tickets.json
@@ -119,7 +133,7 @@ jobs:
           REASONS=$(jq -r '[.[] | . as $t
             | [ (if $t.found == false then "not found in Jira" else empty end),
                 (if $t.found and ($t.status | ascii_downcase | test("cancel|^idea$")) then "Jira status is \($t.status) (not approved work)" else empty end),
-                (if $t.found and $t.has_spec == false then "no spec at specs/\($t.key)/spec.md on main" else empty end) ]
+                (if $t.found and $t.type != "Bug" and $t.has_spec == false then "no spec at specs/\($t.key)/spec.md on main" else empty end) ]
             | select(length > 0) | "\($t.key): " + join(" and ")] | join("; ")' tickets.json)
           # Spec lane: Idea allowed, no spec on main expected, Cancelled still blocked
           SPEC_REASONS=$(jq -r '[.[] | . as $t
@@ -145,6 +159,10 @@ jobs:
           fi
           echo "Specs changed: ${SPEC_KEYS:-none} | maintenance ticket: ${MAINT:-none}"
           echo "MAINT=$MAINT" >> "$GITHUB_ENV"
+          BUG_NOTE=$(jq -r '[.[] | select(.found and .type == "Bug")
+            | if .has_spec then "\(.key) checked against the spec of \(.origins | join(", "))"
+              else "\(.key) has no linked spec on main, judged against the bug report only" end] | join("; ")' tickets.json)
+          echo "BUG_NOTE=$BUG_NOTE" >> "$GITHUB_ENV"
 
           if [ "$EMERGENCY" = "true" ]; then
             GATE="emergency"
@@ -378,6 +396,9 @@ jobs:
             "$RESULT" "$CITED" "${REVIEWER:-none}" "$DETAIL" > comment.md
           if [ -n "$MAINT" ]; then
             echo "**Maintenance ticket:** $MAINT" >> comment.md
+          fi
+          if [ -n "$BUG_NOTE" ]; then
+            echo "**Bug fix:** $BUG_NOTE" >> comment.md
           fi
 
           gh pr comment "$PR_NUMBER" --body-file comment.md
